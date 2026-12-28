@@ -1,0 +1,7 @@
+/// Reads fonts, places letters and draws them. No window, UI kit or system library required.
+Package {
+    name: "nako.text"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["nako_text_*"] }
+}

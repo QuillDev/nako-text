@@ -1,0 +1,245 @@
+/// Glyph outlines and the gray pictures made from them.
+namespace nako.text
+
+/// Follows an outline and keeps it as straight lines, in pixels with y down.
+struct Pen {
+    k: f32, shift: f32
+    lines: Vec<f32> = []
+    x: f32 = 0.0, y: f32 = 0.0
+    from_x: f32 = 0.0, from_y: f32 = 0.0
+    left: f32 = 1.0e9, top: f32 = 1.0e9, right: f32 = -1.0e9, bottom: f32 = -1.0e9
+}
+const MOST_LINES: u64 = 400_000
+
+fn Pen.close(mut p: Pen) { let x = p.from_x; let y = p.from_y; p.straight(x, y) }
+fn Pen.go(mut p: Pen, x: f32, y: f32) {
+    p.close()
+    p.x = x * p.k + p.shift
+    p.y = -y * p.k
+    p.from_x = p.x
+    p.from_y = p.y
+}
+fn Pen.straight(mut p: Pen, x: f32, y: f32) {
+    if (x != p.x || y != p.y) && p.lines.len() < MOST_LINES {
+        p.left = std.f32.min(p.left, std.f32.min(p.x, x))
+        p.right = std.f32.max(p.right, std.f32.max(p.x, x))
+        p.top = std.f32.min(p.top, std.f32.min(p.y, y))
+        p.bottom = std.f32.max(p.bottom, std.f32.max(p.y, y))
+        p.lines.push(p.x)
+        p.lines.push(p.y)
+        p.lines.push(x)
+        p.lines.push(y)
+    }
+    p.x = x
+    p.y = y
+}
+fn Pen.line(mut p: Pen, x: f32, y: f32) { let k = p.k; let s = p.shift; p.straight(x * k + s, -y * k) }
+/// Enough straight pieces that none is off by more than a fiftieth of a pixel.
+fn pieces(off: f32) -> u64 { std.f32.clamp(std.f32.ceil(std.f32.sqrt(off * 50.0)), 1.0, 64.0).to_u64() }
+fn Pen.curve(mut p: Pen, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) {
+    let k = p.k
+    let (x0, y0) = (p.x, p.y)
+    let (x1, y1) = (ax * k + p.shift, -ay * k)
+    let (x2, y2) = (bx * k + p.shift, -by * k)
+    let (x3, y3) = (cx * k + p.shift, -cy * k)
+    let off = std.f32.max(std.f32.abs(x0 - 2.0 * x1 + x2) + std.f32.abs(y0 - 2.0 * y1 + y2), std.f32.abs(x1 - 2.0 * x2 + x3) + std.f32.abs(y1 - 2.0 * y2 + y3))
+    let n = pieces(off * 0.75)
+    for i in 1..n {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        let (a, b, c, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+        p.straight(a * x0 + b * x1 + c * x2 + e * x3, a * y0 + b * y1 + c * y2 + e * y3)
+    }
+    p.straight(x3, y3)
+}
+fn Pen.bend(mut p: Pen, ax: f32, ay: f32, bx: f32, by: f32) {
+    let k = p.k
+    let (x0, y0) = (p.x, p.y)
+    let (x1, y1) = (ax * k + p.shift, -ay * k)
+    let (x2, y2) = (bx * k + p.shift, -by * k)
+    let n = pieces((std.f32.abs(x0 - 2.0 * x1 + x2) + std.f32.abs(y0 - 2.0 * y1 + y2)) * 0.25)
+    for i in 1..n {
+        let t = i.to_f32() / n.to_f32()
+        let u = 1.0 - t
+        p.straight(u * u * x0 + 2.0 * u * t * x1 + t * t * x2, u * u * y0 + 2.0 * u * t * y1 + t * t * y2)
+    }
+    p.straight(x2, y2)
+}
+
+/// Where a TrueType glyph's outline is. Both are 0 for an empty one.
+fn Font.spot(f: Font, d: [u8], g: u64) -> (u64, u64) {
+    if g >= f.glyphs { return (0, 0) }
+    let from = if f.long_loca { long(d, f.loca + g * 4) } else { word(d, f.loca + g * 2) * 2 }
+    let to = if f.long_loca { long(d, f.loca + g * 4 + 4) } else { word(d, f.loca + g * 2 + 2) * 2 }
+    if to < from + 10 || f.glyf + to > d.len() { (0, 0) } else { (f.glyf + from, f.glyf + to) }
+}
+
+fn part_of_one(d: [u8], at: u64) -> f32 { signed(d, at).to_f32() / 16384.0 }
+
+/// Draws a TrueType glyph moved and stretched by `m`. False for one built in a way we don't read.
+fn Font.trace(f: Font, d: [u8], g: u64, m: [f32; 6], mut pen: Pen, depth: u64, mut left: u64) -> bool {
+    if depth > 6 || left == 0 { return false }
+    left -= 1
+    let (at, end) = f.spot(d, g)
+    if at == 0 { return true }
+    let n = signed(d, at)
+    let p = at + 10
+    if n < 0 {
+        loop {
+            let flags = word(d, p)
+            let part = word(d, p + 2)
+            if flags & 2 == 0 || p >= end { return false }
+            let (x, y) = if flags & 1 != 0 { (signed(d, p + 4).to_f32(), signed(d, p + 6).to_f32()) } else { (byte(d, p + 4).to_u8().to_i8().to_f32(), byte(d, p + 5).to_u8().to_i8().to_f32()) }
+            p += if flags & 1 != 0 { 8 } else { 6 }
+            let s: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+            if flags & 8 != 0 { s = [part_of_one(d, p), 0.0, 0.0, part_of_one(d, p)]; p += 2 }
+            else if flags & 0x40 != 0 { s = [part_of_one(d, p), 0.0, 0.0, part_of_one(d, p + 2)]; p += 4 }
+            else if flags & 0x80 != 0 { s = [part_of_one(d, p), part_of_one(d, p + 2), part_of_one(d, p + 4), part_of_one(d, p + 6)]; p += 8 }
+            if flags & 0x800 != 0 { x *= std.f32.sqrt(s[0] * s[0] + s[1] * s[1]); y *= std.f32.sqrt(s[2] * s[2] + s[3] * s[3]) }
+            let inner: [f32; 6] = [
+                s[0] * m[0] + s[1] * m[2], s[0] * m[1] + s[1] * m[3], s[2] * m[0] + s[3] * m[2], s[2] * m[1] + s[3] * m[3]
+                x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
+            ]
+            if !f.trace(d, part, inner, mut pen, depth + 1, mut left) { return false }
+            if flags & 0x20 == 0 { return true }
+        }
+    }
+    let contours = n.to_u64()
+    if contours == 0 { return true }
+    let points = word(d, p + contours * 2 - 2) + 1
+    let flags: Vec<u8> = []
+    let q = p + contours * 2
+    q += 2 + word(d, q)
+    while flags.len() < points {
+        if q >= end { return false }
+        let b = d[q]
+        q += 1
+        let times: u64 = 1
+        if b & 8 != 0 { times += byte(d, q); q += 1 }
+        for _i in 0..times { flags.push(b) }
+    }
+    let xs: Vec<f32> = Vec.with_capacity(points)
+    let ys: Vec<f32> = Vec.with_capacity(points)
+    for axis in 0..2u64 {
+        let short: u8 = if axis == 0 { 2 } else { 4 }
+        let same: u8 = if axis == 0 { 16 } else { 32 }
+        let v: i32 = 0
+        for i in 0..points {
+            let b = flags[i]
+            if b & short != 0 { let by = byte(d, q).to_i32(); v += if b & same != 0 { by } else { -by }; q += 1 }
+            else if b & same == 0 { v += signed(d, q); q += 2 }
+            if axis == 0 { xs.push(v.to_f32()) } else { ys.push(v.to_f32()) }
+        }
+    }
+    for i in 0..points {
+        let (x, y) = (xs[i], ys[i])
+        xs[i] = x * m[0] + y * m[2] + m[4]
+        ys[i] = x * m[1] + y * m[3] + m[5]
+    }
+    let first: u64 = 0
+    for c in 0..contours {
+        let last = word(d, p + c * 2)
+        if last >= points || last + 1 < first { return false }
+        let count = last + 1 - first
+        if count > 1 {
+            // Start on the outline: at a point of it, or halfway between two that only bend it.
+            let start = first
+            while start < last && flags[start] & 1 == 0 { start += 1 }
+            let on = flags[start] & 1 != 0
+            let sx = if on { xs[start] } else { (xs[first] + xs[last]) * 0.5 }
+            let sy = if on { ys[start] } else { (ys[first] + ys[last]) * 0.5 }
+            if !on { start = last }
+            pen.go(sx, sy)
+            let bend: Option<(f32, f32)> = .None
+            for k in 1..count + 1 {
+                let i = first + (start - first + k) % count
+                if k == count && on { break }
+                let (x, y) = (xs[i], ys[i])
+                if flags[i] & 1 != 0 {
+                    if bend is .Some(b) { pen.bend(b.0, b.1, x, y) } else { pen.line(x, y) }
+                    bend = .None
+                } else {
+                    if bend is .Some(b) { pen.bend(b.0, b.1, (b.0 + x) * 0.5, (b.1 + y) * 0.5) }
+                    bend = .Some((x, y))
+                }
+            }
+            if bend is .Some(b) { pen.bend(b.0, b.1, sx, sy) } else { pen.line(sx, sy) }
+        }
+        first = last + 1
+    }
+    true
+}
+
+/// A glyph's picture: how much of each pixel it covers, and where it sits from the pen.
+struct Picture { left: i32 = 0, top: i32 = 0, w: u64 = 0, h: u64 = 0, cover: Vec<u8> = [] }
+
+/// Draws a glyph at `px` pixels per em, `shift` pixels to the right.
+/// `.None` for a font or glyph we can't read, and an empty picture for a space or one over `most` pixels.
+fn Font.draw(f: Font, d: [u8], g: u64, px: f32, shift: f32, most: u64) -> Option<Picture> {
+    let pen = Pen { k: px / f.units.to_f32(), shift }
+    if f.cff != 0 {
+        if !f.follow(d, g, mut pen) { return .None }
+    } else {
+        // The table of widths, not the outline, says where the left edge is.
+        let (at, _) = f.spot(d, g)
+        let x = if at == 0 { 0.0 } else { (f.left(d, g) - signed(d, at + 2)).to_f32() }
+        let left: u64 = 256
+        if !f.trace(d, g, [1.0, 0.0, 0.0, 1.0, x, 0.0], mut pen, 0, mut left) { return .None }
+    }
+    pen.close()
+    .Some(pen.fill(most))
+}
+
+/// Fills the outline. Each edge adds how much it covers of the pixels it crosses, and a running sum along the row fills the rest.
+fn Pen.fill(p: Pen, most: u64) -> Picture {
+    if p.lines.is_empty() { return Picture {} }
+    let (left, top) = (std.f32.floor(p.left), std.f32.floor(p.top))
+    let (wide, tall) = (std.f32.ceil(p.right) - left, std.f32.ceil(p.bottom) - top)
+    if !(wide >= 1.0 && tall >= 1.0 && wide <= most.to_f32() && tall <= most.to_f32()) { return Picture {} }
+    let (w, h) = (wide.to_u64(), tall.to_u64())
+    let row = w + 2
+    let sums: Vec<f32> = Vec.filled(row * h, 0.0)
+    for n in 0..p.lines.len() / 4 {
+        let (ax, ay, bx, by) = (p.lines[n * 4] - left, p.lines[n * 4 + 1] - top, p.lines[n * 4 + 2] - left, p.lines[n * 4 + 3] - top)
+        if ay == by { continue }
+        let way: f32 = if ay < by { 1.0 } else { -1.0 }
+        if ay > by { let (x, y) = (ax, ay); ax = bx; ay = by; bx = x; by = y }
+        let slope = (bx - ax) / (by - ay)
+        let x = ax
+        let y = ay.to_u64()
+        while y < h && y.to_f32() < by {
+            let dy = std.f32.min(y.to_f32() + 1.0, by) - std.f32.max(y.to_f32(), ay)
+            let next = std.f32.clamp(x + slope * dy, 0.0, wide)
+            let a = dy * way
+            let (x0, x1) = if x < next { (x, next) } else { (next, x) }
+            let first = std.num.min(x0.to_u64(), w)
+            let end = std.num.min(std.f32.ceil(x1).to_u64(), w)
+            let at = y * row
+            if end <= first + 1 {
+                let inside = a * ((x0 + x1) * 0.5 - first.to_f32())
+                sums[at + first] += a - inside
+                sums[at + first + 1] += inside
+            } else {
+                for c in first..end {
+                    let l = std.f32.max(c.to_f32(), x0)
+                    let r = std.f32.min(c.to_f32() + 1.0, x1)
+                    let piece = a * (r - l) / (x1 - x0)
+                    let inside = piece * ((l + r) * 0.5 - c.to_f32())
+                    sums[at + c] += piece - inside
+                    sums[at + c + 1] += inside
+                }
+            }
+            x = next
+            y += 1
+        }
+    }
+    let cover: Vec<u8> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let sum: f32 = 0.0
+        for x in 0..w {
+            sum += sums[y * row + x]
+            cover.push(std.f32.min(std.f32.abs(sum) * 255.0 + 0.5, 255.0).to_u8())
+        }
+    }
+    Picture { left: left.to_i32(), top: top.to_i32(), w, h, cover: move cover }
+}

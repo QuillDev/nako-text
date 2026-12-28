@@ -1,0 +1,24 @@
+namespace nako.text
+
+test "an edge halfway through a pixel covers half of it" {
+    let pen = Pen { k: 1.0, shift: 0.0 }
+    pen.go(0.5, 0.0)
+    pen.line(2.0, 0.0)
+    pen.line(2.0, 2.0)
+    pen.line(0.5, 2.0)
+    pen.close()
+    let p = pen.fill(256)
+    let want: Vec<u8> = [128, 255, 128, 255]
+    assert p.left == 0 && p.top == -2 && p.w == 2 && p.h == 2
+    assert p.cover == want
+}
+
+test "scripts that need marks or run right to left are handed back" {
+    for c in [0x41u32, 0xe9u32, 0x416u32, 0x3042u32, 0x9032u32, 0xb098u32] { assert ours(c) }
+    for c in [0x301u32, 0x5d0u32, 0x645u32, 0x939u32, 0x3099u32, 0x1f600u32] { assert !ours(c) }
+}
+
+test "a file that isn't a font is refused" {
+    assert Font.open([], 0) is .None
+    assert Font.open(b"OTTO\xff\xff\xff\xff\xff\xff\xff\xff", 0) is .None
+}

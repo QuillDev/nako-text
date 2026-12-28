@@ -1,0 +1,214 @@
+/// Outlines in PostScript form, which most Chinese, Japanese and Korean fonts use.
+namespace nako.text
+
+/// A list of byte strings: how many, how wide its offsets are, where they start and where the data does.
+@derive(Copy)
+struct List { n: u64 = 0, size: u64 = 1, offsets: u64 = 0, data: u64 = 0 }
+
+fn List.read(d: [u8], at: u64, big: bool) -> List {
+    let n = if big { long(d, at) } else { word(d, at) }
+    let p = at + (if big { 4u64 } else { 2u64 })
+    if n == 0 { return List { data: p - 1 } }
+    let size = byte(d, p)
+    List { n, size, offsets: p + 1, data: p + (n + 1) * size }
+}
+fn List.offset(l: List, d: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..std.num.min(l.size, 4) { v = (v << 8) | byte(d, l.offsets + i * l.size + k) }
+    l.data + v
+}
+fn List.item(l: List, d: [u8], i: u64) -> (u64, u64) { if i < l.n { (l.offset(d, i), l.offset(d, i + 1)) } else { (0, 0) } }
+fn List.end(l: List, d: [u8]) -> u64 { if l.n == 0 { l.data + 1 } else { l.offset(d, l.n) } }
+
+/// The last two numbers given to `want` in a dictionary. Two-byte names are 0xc00 and up.
+fn entry(d: [u8], range: (u64, u64), want: u64) -> Option<(u64, u64)> {
+    let a: i64 = 0
+    let b: i64 = 0
+    let p = range.0
+    let end = std.num.min(range.1, d.len())
+    while p < end {
+        let v = byte(d, p)
+        p += 1
+        let n: i64 = 0
+        if v < 28 {
+            if v == 12 { v = 0xc00 | byte(d, p); p += 1 }
+            if v == want { return if a < 0 || b < 0 { .None } else { .Some((a.to_u64(), b.to_u64())) } }
+            a = 0
+            b = 0
+            continue
+        } else if v == 28 { n = signed(d, p).to_i64(); p += 2 }
+        else if v == 29 { n = long(d, p).to_u32().to_i32().to_i64(); p += 4 }
+        else if v == 30 { while p < end && byte(d, p) & 15 != 15 && byte(d, p) >> 4 != 15 { p += 1 }; p += 1 }
+        else if v < 247 { n = v.to_i64() - 139 }
+        else if v < 251 { n = ((v - 247) * 256 + byte(d, p) + 108).to_i64(); p += 1 }
+        else { n = -((v - 251) * 256 + byte(d, p) + 108).to_i64(); p += 1 }
+        a = b
+        b = n
+    }
+    .None
+}
+
+/// Which of a font's parts draws a glyph.
+fn part(d: [u8], at: u64, g: u64) -> u64 {
+    if at == 0 { return 0 }
+    let format = byte(d, at)
+    if format == 0 { return byte(d, at + 1 + g) }
+    let big = format == 4
+    let n = if big { long(d, at + 1) } else { word(d, at + 1) }
+    let rows = at + (if big { 5u64 } else { 3u64 })
+    let size: u64 = if big { 6 } else { 3 }
+    // A row starts where the one before it ends.
+    let i = first_row(n, g + 1, { i => if big { long(d, rows + (i + 1) * size) } else { word(d, rows + (i + 1) * size) } })
+    if i >= n { 0 } else if big { word(d, rows + i * size + 4) } else { byte(d, rows + i * size + 2) }
+}
+
+/// A glyph's drawing program as it runs.
+struct Run {
+    stack: Vec<f32> = [], x: f32 = 0.0, y: f32 = 0.0
+    stems: u64 = 0, done: bool = false, left: u64 = 100_000
+    shared: List, own: List
+    /// The table of weights, and which of its rows is in use.
+    vary: u64 = 0, row: u64 = 0, cff2: bool
+}
+
+fn Font.follow(f: Font, d: [u8], g: u64, mut pen: Pen) -> bool {
+    let base = f.cff
+    let top: (u64, u64) = (0, 0)
+    let shared = List {}
+    if f.cff2 {
+        top = (base + byte(d, base + 2), base + byte(d, base + 2) + word(d, base + 3))
+        shared = List.read(d, top.1, true)
+    } else {
+        let tops = List.read(d, List.read(d, base + byte(d, base + 2), false).end(d), false)
+        top = tops.item(d, 0)
+        shared = List.read(d, List.read(d, tops.end(d), false).end(d), false)
+    }
+    let .Some(programs) = entry(d, top, 17) else { return false }
+    let list = List.read(d, base + programs.1, f.cff2)
+    if g >= list.n { return false }
+    let private = entry(d, top, 18)
+    if entry(d, top, 0xc24) is .Some(parts) {
+        let which = match entry(d, top, 0xc25) { .Some(at) => part(d, base + at.1, g), .None => 0 }
+        private = entry(d, List.read(d, base + parts.1, f.cff2).item(d, which), 18)
+    }
+    let own = List {}
+    let row: u64 = 0
+    if private is .Some(p) {
+        let range = (base + p.1, base + p.1 + p.0)
+        if entry(d, range, 19) is .Some(at) { own = List.read(d, range.0 + at.1, f.cff2) }
+        if entry(d, range, 22) is .Some(v) { row = v.1 }
+    }
+    let vary = match entry(d, top, 24) { .Some(v) if f.cff2 => base + v.1 + 2, _ => 0 }
+    let r = Run { shared, own, vary, row, cff2: f.cff2 }
+    r.run(d, list.item(d, g), mut pen, 0)
+}
+
+fn Run.go(mut r: Run, mut pen: Pen, dx: f32, dy: f32) { r.x += dx; r.y += dy; pen.go(r.x, r.y); r.stack.clear() }
+fn Run.line(mut r: Run, mut pen: Pen, dx: f32, dy: f32) { r.x += dx; r.y += dy; pen.line(r.x, r.y) }
+fn Run.curve(mut r: Run, mut pen: Pen, a: f32, b: f32, c: f32, e: f32, g: f32, h: f32) {
+    let (x1, y1) = (r.x + a, r.y + b)
+    let (x2, y2) = (x1 + c, y1 + e)
+    r.x = x2 + g
+    r.y = y2 + h
+    pen.curve(x1, y1, x2, y2, r.x, r.y)
+}
+/// Curves that start flat along one axis and end flat along the other, taking turns.
+fn Run.turns(mut r: Run, mut pen: Pen, across: bool) {
+    let s = std.mem.take(mut r.stack)
+    let n = s.len()
+    let i: u64 = 0
+    let flat = across
+    while i + 4 <= n {
+        let last = if n - i == 5 { s[i + 4] } else { 0.0 }
+        if flat { r.curve(mut pen, s[i], 0.0, s[i + 1], s[i + 2], last, s[i + 3]) } else { r.curve(mut pen, 0.0, s[i], s[i + 1], s[i + 2], s[i + 3], last) }
+        flat = !flat
+        i += 4
+    }
+}
+
+/// Runs a program. False when it uses something we don't draw.
+fn Run.run(mut r: Run, d: [u8], range: (u64, u64), mut pen: Pen, depth: u64) -> bool {
+    if depth > 10 { return false }
+    let p = range.0
+    let end = std.num.min(range.1, d.len())
+    while p < end && !r.done {
+        if r.left == 0 || r.stack.len() > 513 { return false }
+        r.left -= 1
+        let v = byte(d, p)
+        p += 1
+        if v == 28 { r.stack.push(signed(d, p).to_f32()); p += 2; continue }
+        if v >= 32 {
+            if v < 247 { r.stack.push(v.to_f32() - 139.0) }
+            else if v < 251 { r.stack.push(((v - 247) * 256 + byte(d, p) + 108).to_f32()); p += 1 }
+            else if v < 255 { r.stack.push(-((v - 251) * 256 + byte(d, p) + 108).to_f32()); p += 1 }
+            else { r.stack.push(long(d, p).to_u32().to_i32().to_f32() / 65536.0); p += 4 }
+            continue
+        }
+        let n = r.stack.len()
+        if v == 10 || v == 29 {
+            if n == 0 { return false }
+            let l = if v == 10 { r.own } else { r.shared }
+            let bias: i64 = if l.n < 1240 { 107 } else if l.n < 33_900 { 1131 } else { 32_768 }
+            let i = r.stack[n - 1].to_i64() + bias
+            r.stack.truncate(n - 1)
+            if i < 0 || i.to_u64() >= l.n || !r.run(d, l.item(d, i.to_u64()), mut pen, depth + 1) { return false }
+            continue
+        }
+        if v == 11 { return true }
+        if v == 14 { if n >= 4 { return false }; r.done = true; return true }
+        if v == 16 {
+            // Each number comes with how much the other weights change it. We draw the font's own weight.
+            if !r.cff2 || n == 0 { return false }
+            let each = word(d, r.vary + long(d, r.vary + 8 + r.row * 4) + 4) + 1
+            let keep = r.stack[n - 1].to_u64()
+            if keep * each > n - 1 { return false }
+            r.stack.truncate(n - 1 - keep * (each - 1))
+            continue
+        }
+        if v == 1 || v == 3 || v == 18 || v == 23 { r.stems += n / 2; r.stack.clear(); continue }
+        if v == 19 || v == 20 { r.stems += n / 2; p += (r.stems + 7) / 8; r.stack.clear(); continue }
+        if v == 21 { if n < 2 { return false }; let (x, y) = (r.stack[n - 2], r.stack[n - 1]); r.go(mut pen, x, y); continue }
+        if v == 22 { if n < 1 { return false }; let x = r.stack[n - 1]; r.go(mut pen, x, 0.0); continue }
+        if v == 4 { if n < 1 { return false }; let y = r.stack[n - 1]; r.go(mut pen, 0.0, y); continue }
+        if v == 30 || v == 31 { r.turns(mut pen, v == 31); continue }
+        let s = std.mem.take(mut r.stack)
+        let i: u64 = 0
+        match v {
+            5 => { while i + 2 <= n { r.line(mut pen, s[i], s[i + 1]); i += 2 } }
+            6 | 7 => { while i < n { if (i % 2 == 0) == (v == 6) { r.line(mut pen, s[i], 0.0) } else { r.line(mut pen, 0.0, s[i]) }; i += 1 } }
+            8 | 24 => {
+                while i + 6 <= n { r.curve(mut pen, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]); i += 6 }
+                if v == 24 && i + 2 <= n { r.line(mut pen, s[i], s[i + 1]) }
+            }
+            25 => {
+                while i + 8 <= n { r.line(mut pen, s[i], s[i + 1]); i += 2 }
+                if i + 6 <= n { r.curve(mut pen, s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5]) }
+            }
+            26 | 27 => {
+                let side: f32 = 0.0
+                if n % 4 != 0 && n > 0 { side = s[0]; i = 1 }
+                while i + 4 <= n {
+                    if v == 26 { r.curve(mut pen, side, s[i], s[i + 1], s[i + 2], 0.0, s[i + 3]) } else { r.curve(mut pen, s[i], side, s[i + 1], s[i + 2], s[i + 3], 0.0) }
+                    side = 0.0
+                    i += 4
+                }
+            }
+            15 => { if n == 0 { return false }; r.row = s[n - 1].to_u64() }
+            12 => {
+                let op = byte(d, p)
+                p += 1
+                if op == 35 && n >= 12 { r.curve(mut pen, s[0], s[1], s[2], s[3], s[4], s[5]); r.curve(mut pen, s[6], s[7], s[8], s[9], s[10], s[11]) }
+                else if op == 34 && n >= 7 { r.curve(mut pen, s[0], 0.0, s[1], s[2], s[3], 0.0); r.curve(mut pen, s[4], 0.0, s[5], -s[2], s[6], 0.0) }
+                else if op == 36 && n >= 9 { r.curve(mut pen, s[0], s[1], s[2], s[3], s[4], 0.0); r.curve(mut pen, s[5], 0.0, s[6], s[7], s[8], -(s[1] + s[3] + s[7])) }
+                else if op == 37 && n >= 11 {
+                    let (x, y) = (s[0] + s[2] + s[4] + s[6] + s[8], s[1] + s[3] + s[5] + s[7] + s[9])
+                    let across = std.f32.abs(x) > std.f32.abs(y)
+                    r.curve(mut pen, s[0], s[1], s[2], s[3], s[4], s[5])
+                    r.curve(mut pen, s[6], s[7], s[8], s[9], if across { s[10] } else { -x }, if across { -y } else { s[10] })
+                } else { return false }
+            }
+            _ => { return false }
+        }
+    }
+    true
+}

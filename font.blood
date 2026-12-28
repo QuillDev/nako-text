@@ -1,0 +1,120 @@
+/// Font files: where each table is, which glyph draws a character and how wide it is.
+/// Fonts come from outside, so reads past the end give 0 instead of stopping the app.
+namespace nako.text
+
+fn byte(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+fn word(d: [u8], at: u64) -> u64 { if at + 2 <= d.len() { (d[at].to_u64() << 8) | d[at + 1].to_u64() } else { 0 } }
+fn signed(d: [u8], at: u64) -> i32 { word(d, at).to_u16().to_i16().to_i32() }
+fn long(d: [u8], at: u64) -> u64 { (word(d, at) << 16) | word(d, at + 2) }
+
+/// Offsets from the start of the file. 0 is a table the font doesn't have.
+@derive(Copy)
+struct Font {
+    units: u64 = 0, glyphs: u64 = 0
+    cmap: u64 = 0, wide: bool = false
+    hmtx: u64 = 0, steps: u64 = 0
+    glyf: u64 = 0, loca: u64 = 0, long_loca: bool = false
+    cff: u64 = 0, cff2: bool = false
+    gdef: u64 = 0, gsub: u64 = 0, gpos: u64 = 0, kern: u64 = 0
+}
+
+/// `index` picks a font from a collection. `.None` when it isn't one we can draw.
+fn Font.open(d: [u8], index: u64) -> Option<Font> {
+    let base: u64 = 0
+    if long(d, 0) == 0x7474_6366 {
+        if index >= long(d, 8) { return .None }
+        base = long(d, 12 + index * 4)
+    }
+    let kind = long(d, base)
+    if kind != 0x0001_0000 && kind != 0x7472_7565 && kind != 0x4f54_544f { return .None }
+    let f = Font {}
+    let head: u64 = 0
+    let maxp: u64 = 0
+    let hhea: u64 = 0
+    let cmap: u64 = 0
+    for i in 0..word(d, base + 4) {
+        let row = base + 12 + i * 16
+        let at = long(d, row + 8)
+        match long(d, row) {
+            0x6865_6164 => { head = at }
+            0x6d61_7870 => { maxp = at }
+            0x6868_6561 => { hhea = at }
+            0x636d_6170 => { cmap = at }
+            0x686d_7478 => { f.hmtx = at }
+            0x676c_7966 => { f.glyf = at }
+            0x6c6f_6361 => { f.loca = at }
+            0x4346_4620 => { f.cff = at }
+            0x4346_4632 => { f.cff = at; f.cff2 = true }
+            0x4744_4546 => { f.gdef = at }
+            0x4753_5542 => { f.gsub = at }
+            0x4750_4f53 => { f.gpos = at }
+            0x6b65_726e => { f.kern = at }
+            _ => {}
+        }
+    }
+    if head == 0 || maxp == 0 || hhea == 0 || cmap == 0 || f.hmtx == 0 { return .None }
+    if f.cff == 0 && (f.glyf == 0 || f.loca == 0) { return .None }
+    f.units = word(d, head + 18)
+    f.long_loca = word(d, head + 50) != 0
+    f.glyphs = word(d, maxp + 4)
+    f.steps = word(d, hhea + 34)
+    if f.units == 0 || f.steps == 0 { return .None }
+    let best: u64 = 0
+    for i in 0..word(d, cmap + 2) {
+        let row = cmap + 4 + i * 8
+        let platform = word(d, row)
+        let encoding = word(d, row + 2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let at = cmap + long(d, row + 4)
+        let rank: u64 = match word(d, at) { 12 => 2, 4 => 1, _ => 0 }
+        if rank > best { best = rank; f.cmap = at; f.wide = rank == 2 }
+    }
+    if best == 0 { .None } else { .Some(f) }
+}
+
+/// The first of `n` sorted rows whose last value, read by `last`, is at least `want`.
+fn first_row(n: u64, want: u64, last: u64 -> u64 from { last }) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if last(mid) < want { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Font.lookup(f: Font, d: [u8], c: u64) -> u64 {
+    let g: u64 = 0
+    if f.wide {
+        let n = long(d, f.cmap + 12)
+        let row = f.cmap + 16 + first_row(n, c, { i => long(d, f.cmap + 20 + i * 12) }) * 12
+        if row < f.cmap + 16 + n * 12 && long(d, row) <= c { g = long(d, row + 8) + c - long(d, row) }
+    } else if c < 0xffff {
+        let n = word(d, f.cmap + 6) / 2
+        let ends = f.cmap + 14
+        let i = first_row(n, c, { i => word(d, ends + i * 2) })
+        let starts = ends + n * 2 + 2
+        let from = word(d, starts + i * 2)
+        if i < n && from <= c {
+            let delta = word(d, starts + (n + i) * 2)
+            let at = starts + (2 * n + i) * 2
+            let skip = word(d, at)
+            g = if skip == 0 { c } else { word(d, at + skip + (c - from) * 2) }
+            if skip == 0 || g != 0 { g = (g + delta) & 0xffff }
+        }
+    }
+    if g < f.glyphs { g } else { 0 }
+}
+
+/// The glyph for a character, or 0. A few spaces and hyphens have a stand-in.
+fn Font.glyph(f: Font, d: [u8], c: u64) -> u64 {
+    let g = f.lookup(d, c)
+    if g != 0 { return g }
+    match c { 0xa0 => f.lookup(d, 0x20), 0x2011 => f.lookup(d, 0x2010), _ => 0 }
+}
+
+/// How far a glyph moves the pen, and where its left edge is, in font units.
+fn Font.step(f: Font, d: [u8], g: u64) -> i32 { word(d, f.hmtx + std.num.min(g, f.steps - 1) * 4).to_i32() }
+fn Font.left(f: Font, d: [u8], g: u64) -> i32 {
+    if g < f.steps { signed(d, f.hmtx + g * 4 + 2) } else { signed(d, f.hmtx + f.steps * 4 + (g - f.steps) * 2) }
+}

@@ -1,0 +1,421 @@
+/// Turns characters into placed glyphs with the font's own rules for joining and spacing letters.
+/// Covers scripts that run left to right without marks: Latin, Greek, Cyrillic, Chinese, Japanese and Korean.
+namespace nako.text
+
+/// Lengths in font units, y up. `from` is the first byte of the text it came from.
+@derive(Copy)
+struct Item { g: u64, from: u32, step: i32 = 0, x: i32 = 0, y: i32 = 0 }
+
+/// Whether we can place this character ourselves.
+fn ours(c: u32) -> bool {
+    if c < 0x2000 { return (c >= 0x20 && c < 0x7f) || (c >= 0xa0 && c < 0x300 && c != 0xad) || (c >= 0x370 && c < 0x483) || (c >= 0x48a && c < 0x530) || c >= 0x1e00 }
+    if c < 0x3000 { return c < 0x200b || (c >= 0x2010 && c < 0x2028) || (c >= 0x202f && c < 0x2060) || (c >= 0x2070 && c < 0x20d0) || (c >= 0x2100 && c < 0x2c00) || (c >= 0x2c60 && c < 0x2c80) || c >= 0x2e00 }
+    if c < 0xe000 { return (c < 0xa000 && !(c >= 0x302a && c < 0x3030) && c != 0x3099 && c != 0x309a) || (c >= 0xac00 && c < 0xd7a4) }
+    c < 0xfb00 || (c >= 0xfe30 && c < 0xfe70) || (c > 0xff00 && c < 0xfff0) || (c >= 0x1d400 && c < 0x1d800) || (c >= 0x20000 && c < 0x40000)
+}
+
+/// The font's name for a character's script. 0 for one that every script uses.
+fn script(c: u32) -> u64 {
+    if (c | 0x20 >= 'a' && c | 0x20 <= 'z') || c == 0xaa || c == 0xba || (c >= 0xc0 && c < 0x2b9 && c != 0xd7 && c != 0xf7) || (c >= 0x1e00 && c < 0x1f00) || (c >= 0x2c60 && c < 0x2c80) || (c >= 0xff21 && c < 0xff5b && (c < 0xff3b || c > 0xff40)) { return 0x6c61_746e }
+    if (c >= 0x370 && c < 0x400) || (c >= 0x1f00 && c < 0x2000) { return 0x6772_656b }
+    if c >= 0x400 && c < 0x530 { return 0x6379_726c }
+    if (c > 0x3040 && c < 0x30fb) || (c > 0x30fc && c < 0x3100) || (c >= 0x31f0 && c < 0x3200) || (c >= 0xff66 && c < 0xff9e) { return 0x6b61_6e61 }
+    if (c >= 0xac00 && c < 0xd7a4) || (c > 0x3130 && c < 0x318f) { return 0x6861_6e67 }
+    if (c >= 0x2e80 && c < 0x2fe0) || c == 0x3005 || c == 0x3007 || (c >= 0x3400 && c < 0xa000 && !(c >= 0x4dc0 && c < 0x4e00)) || (c >= 0xf900 && c < 0xfb00) || c >= 0x20000 { return 0x6861_6e69 }
+    0
+}
+
+/// A glyph's place in a coverage table, or -1.
+fn cover(d: [u8], at: u64, g: u64) -> i64 {
+    let n = word(d, at + 2)
+    if word(d, at) == 1 {
+        let i = first_row(n, g, { i => word(d, at + 4 + i * 2) })
+        return if i < n && word(d, at + 4 + i * 2) == g { i.to_i64() } else { -1 }
+    }
+    let i = first_row(n, g, { i => word(d, at + 6 + i * 6) })
+    let row = at + 4 + i * 6
+    if i < n && word(d, row) <= g { (word(d, row + 4) + g - word(d, row)).to_i64() } else { -1 }
+}
+
+fn class(d: [u8], at: u64, g: u64) -> u64 {
+    if word(d, at) == 1 {
+        let first = word(d, at + 2)
+        return if g >= first && g - first < word(d, at + 4) { word(d, at + 6 + (g - first) * 2) } else { 0 }
+    }
+    let n = word(d, at + 2)
+    let i = first_row(n, g, { i => word(d, at + 6 + i * 6) })
+    let row = at + 4 + i * 6
+    if i < n && word(d, row) <= g { word(d, row + 4) } else { 0 }
+}
+
+/// 1 letter, 2 ligature, 3 mark, 4 part of one. 0 when the font doesn't say.
+fn Font.kind(f: Font, d: [u8], g: u64) -> u64 {
+    let at = if f.gdef == 0 { 0 } else { word(d, f.gdef + 4) }
+    if at == 0 { 0 } else { class(d, f.gdef + at, g) }
+}
+
+/// One table of rules at work on a line. `left` stops a broken font from running forever.
+struct Rules { f: Font, table: u64, moves: bool, items: Vec<Item>, left: u64 }
+
+fn Rules.skips(r: Rules, d: [u8], flag: u64, i: u64) -> bool {
+    if flag & 14 == 0 { return false }
+    match r.f.kind(d, r.items[i].g) { 1 => flag & 2 != 0, 2 => flag & 4 != 0, 3 => flag & 8 != 0, _ => false }
+}
+/// The next item this rule looks at, or the end.
+fn Rules.after(r: Rules, d: [u8], flag: u64, i: u64) -> u64 {
+    let j = i + 1
+    while j < r.items.len() && r.skips(d, flag, j) { j += 1 }
+    j
+}
+
+/// Moves or widens an item by a value record.
+fn Rules.shift(mut r: Rules, d: [u8], at: u64, format: u64, i: u64) {
+    let p = at
+    if format & 1 != 0 { r.items[i].x += signed(d, p); p += 2 }
+    if format & 2 != 0 { r.items[i].y += signed(d, p); p += 2 }
+    if format & 4 != 0 { r.items[i].step += signed(d, p) }
+}
+fn record(format: u64) -> u64 {
+    let n: u64 = 0
+    for b in 0..8u64 { n += (format >> b) & 1 }
+    n * 2
+}
+
+/// Tries one rule at item `i`. Returns the item to go on from, or 0 when it didn't apply.
+fn Rules.apply(mut r: Rules, d: [u8], index: u64, i: u64, depth: u64) -> u64 {
+    let list = r.table + word(d, r.table + 8)
+    if index >= word(d, list) || depth > 6 || i >= r.items.len() { return 0 }
+    let look = list + word(d, list + 2 + index * 2)
+    let flag = word(d, look + 2)
+    if r.skips(d, flag, i) { return 0 }
+    for s in 0..word(d, look + 4) {
+        if r.left == 0 { return 0 }
+        r.left -= 1
+        let at = look + word(d, look + 6 + s * 2)
+        let kind = word(d, look)
+        if kind == (if r.moves { 9u64 } else { 7u64 }) { kind = word(d, at + 2); at += long(d, at + 4) }
+        let next = if r.moves {
+            match kind { 1 => r.single_move(d, at, i), 2 => r.pair(d, at, flag, i), 7 => r.context(d, at, flag, i, false, depth), 8 => r.context(d, at, flag, i, true, depth), _ => 0 }
+        } else {
+            match kind { 1 => r.single(d, at, i), 2 => r.several(d, at, i), 4 => r.ligature(d, at, flag, i), 5 => r.context(d, at, flag, i, false, depth), 6 => r.context(d, at, flag, i, true, depth), _ => 0 }
+        }
+        if next != 0 { return next }
+    }
+    0
+}
+
+fn Rules.single(mut r: Rules, d: [u8], at: u64, i: u64) -> u64 {
+    let g = r.items[i].g
+    let c = cover(d, at + word(d, at + 2), g)
+    if c < 0 { return 0 }
+    if word(d, at) == 1 { r.items[i].g = (g + word(d, at + 4)) & 0xffff }
+    else if c.to_u64() < word(d, at + 4) { r.items[i].g = word(d, at + 6 + c.to_u64() * 2) }
+    else { return 0 }
+    i + 1
+}
+
+fn Rules.several(mut r: Rules, d: [u8], at: u64, i: u64) -> u64 {
+    let c = cover(d, at + word(d, at + 2), r.items[i].g)
+    if c < 0 || c.to_u64() >= word(d, at + 4) { return 0 }
+    let set = at + word(d, at + 6 + c.to_u64() * 2)
+    let n = word(d, set)
+    if n == 0 || n > 16 || r.items.len() > MOST { return 0 }
+    let old = r.items[i]
+    let rest = r.items[i + 1..].to_vec()
+    r.items.truncate(i)
+    for k in 0..n { r.items.push(Item { g: word(d, set + 2 + k * 2), ..old }) }
+    for x in rest { r.items.push(x) }
+    i + n
+}
+
+fn Rules.ligature(mut r: Rules, d: [u8], at: u64, flag: u64, i: u64) -> u64 {
+    let c = cover(d, at + word(d, at + 2), r.items[i].g)
+    if c < 0 || c.to_u64() >= word(d, at + 4) { return 0 }
+    let set = at + word(d, at + 6 + c.to_u64() * 2)
+    for k in 0..word(d, set) {
+        let lig = set + word(d, set + 2 + k * 2)
+        let n = word(d, lig + 2)
+        if n == 0 || n > 32 { continue }
+        let used: Vec<u64> = []
+        let j = i
+        for p in 1..n {
+            j = r.after(d, flag, j)
+            if j >= r.items.len() || r.items[j].g != word(d, lig + 2 + p * 2) { break }
+            used.push(j)
+        }
+        if used.len() + 1 != n { continue }
+        r.items[i].g = word(d, lig)
+        let kept = i + 1
+        let next: u64 = 0
+        for p in i + 1..r.items.len() {
+            if next < used.len() && used[next] == p { next += 1 } else { r.items[kept] = r.items[p]; kept += 1 }
+        }
+        r.items.truncate(kept)
+        return i + 1
+    }
+    0
+}
+
+/// How a context rule names glyphs: by glyph, by class or by coverage.
+@derive(Copy)
+enum Names { Glyph, Class(u64), Cover(u64) }
+
+fn names(d: [u8], how: Names, at: u64, g: u64) -> bool {
+    match how { .Glyph => word(d, at) == g, .Class(t) => class(d, t, g) == word(d, at), .Cover(base) => cover(d, base + word(d, at), g) >= 0 }
+}
+
+/// Checks the items around `i` against a rule and runs the rules it names. The three groups are lists of `n` names.
+fn Rules.around(mut r: Rules, d: [u8], flag: u64, i: u64, depth: u64, how: [Names; 3], before: (u64, u64), here: (u64, u64), then: (u64, u64), does: u64, first: u64) -> u64 {
+    if here.1 == 0 || here.1 > 32 { return 0 }
+    let at: Vec<u64> = [i]
+    let j = i
+    for k in first..here.1 {
+        if k > 0 { j = r.after(d, flag, j); if j >= r.items.len() { return 0 }; at.push(j) }
+        if !names(d, how[1], here.0 + (k - first) * 2, r.items[j].g) { return 0 }
+    }
+    let end = j + 1
+    for k in 0..then.1 {
+        j = r.after(d, flag, j)
+        if j >= r.items.len() || !names(d, how[2], then.0 + k * 2, r.items[j].g) { return 0 }
+    }
+    j = i
+    for k in 0..before.1 {
+        while j > 0 && r.skips(d, flag, j - 1) { j -= 1 }
+        if j == 0 { return 0 }
+        j -= 1
+        if !names(d, how[0], before.0 + k * 2, r.items[j].g) { return 0 }
+    }
+    for k in 0..word(d, does) {
+        let place = word(d, does + 2 + k * 4)
+        if place >= at.len() { continue }
+        let was = r.items.len()
+        let _ = r.apply(d, word(d, does + 4 + k * 4), at[place], depth + 1)
+        let now = r.items.len()
+        for p in place + 1..at.len() { at[p] = std.num.max(at[p] + now, at[place] + was) - was }
+        end = std.num.max(end + now, i + 1 + was) - was
+    }
+    end
+}
+
+fn Rules.context(mut r: Rules, d: [u8], at: u64, flag: u64, i: u64, chain: bool, depth: u64) -> u64 {
+    let g = r.items[i].g
+    let format = word(d, at)
+    if format == 3 {
+        let p = at + 2
+        let before: (u64, u64) = (0, 0)
+        let then: (u64, u64) = (0, 0)
+        if chain { before = (p + 2, word(d, p)); p += 2 + before.1 * 2 }
+        let here = (if chain { p + 2 } else { p + 4 }, word(d, p))
+        let does = if chain { p + 2 + here.1 * 2 } else { p + 2 }
+        if chain { then = (does + 2, word(d, does)); does += 2 + then.1 * 2 }
+        if !chain { return r.plain(d, flag, i, depth, .Cover(at), here, 0) }
+        return r.around(d, flag, i, depth, [.Cover(at), .Cover(at), .Cover(at)], before, here, then, does, 0)
+    }
+    if (format != 1 && format != 2) || cover(d, at + word(d, at + 2), g) < 0 { return 0 }
+    let how: [Names; 3] = [.Glyph, .Glyph, .Glyph]
+    let sets = at + 4
+    let set = cover(d, at + word(d, at + 2), g).to_u64()
+    if format == 2 {
+        let mine = at + word(d, at + (if chain { 6u64 } else { 4u64 }))
+        how = if chain { [.Class(at + word(d, at + 4)), .Class(mine), .Class(at + word(d, at + 8))] } else { [.Class(mine), .Class(mine), .Class(mine)] }
+        sets = at + (if chain { 10u64 } else { 6u64 })
+        set = class(d, mine, g)
+    }
+    if set >= word(d, sets) || word(d, sets + 2 + set * 2) == 0 { return 0 }
+    let list = at + word(d, sets + 2 + set * 2)
+    for k in 0..word(d, list) {
+        if r.left == 0 { return 0 }
+        r.left -= 1
+        let p = list + word(d, list + 2 + k * 2)
+        let done = if chain {
+            let before = (p + 2, word(d, p))
+            p += 2 + before.1 * 2
+            let here = (p + 2, word(d, p))
+            p += 2 + std.num.max(here.1, 1) * 2 - 2
+            let then = (p + 2, word(d, p))
+            r.around(d, flag, i, depth, how, before, here, then, p + 2 + then.1 * 2, 1)
+        } else { r.plain(d, flag, i, depth, how[1], (p + 4, word(d, p)), 1) }
+        if done != 0 { return done }
+    }
+    0
+}
+
+/// A context rule without neighbors. Its count of rules to run comes before its names, and the rules after them.
+fn Rules.plain(mut r: Rules, d: [u8], flag: u64, i: u64, depth: u64, how: Names, here: (u64, u64), first: u64) -> u64 {
+    if here.1 == 0 || here.1 > 32 { return 0 }
+    let at: Vec<u64> = [i]
+    let j = i
+    for k in first..here.1 {
+        if k > 0 { j = r.after(d, flag, j); if j >= r.items.len() { return 0 }; at.push(j) }
+        if !names(d, how, here.0 + (k - first) * 2, r.items[j].g) { return 0 }
+    }
+    let does = here.0 + (here.1 - first) * 2
+    let end = j + 1
+    for k in 0..word(d, here.0 - 2) {
+        let place = word(d, does + k * 4)
+        if place >= at.len() { continue }
+        let was = r.items.len()
+        let _ = r.apply(d, word(d, does + 2 + k * 4), at[place], depth + 1)
+        let now = r.items.len()
+        for p in place + 1..at.len() { at[p] = std.num.max(at[p] + now, at[place] + was) - was }
+        end = std.num.max(end + now, i + 1 + was) - was
+    }
+    end
+}
+
+fn Rules.single_move(mut r: Rules, d: [u8], at: u64, i: u64) -> u64 {
+    let c = cover(d, at + word(d, at + 2), r.items[i].g)
+    if c < 0 { return 0 }
+    let format = word(d, at + 4)
+    r.shift(d, if word(d, at) == 1 { at + 6 } else { at + 8 + c.to_u64() * record(format) }, format, i)
+    i + 1
+}
+
+fn Rules.pair(mut r: Rules, d: [u8], at: u64, flag: u64, i: u64) -> u64 {
+    let c = cover(d, at + word(d, at + 2), r.items[i].g)
+    let j = r.after(d, flag, i)
+    if c < 0 || j >= r.items.len() { return 0 }
+    let g = r.items[j].g
+    let a = word(d, at + 4)
+    let b = word(d, at + 6)
+    let size = record(a) + record(b)
+    let value: u64 = 0
+    if word(d, at) == 1 {
+        if c.to_u64() >= word(d, at + 8) { return 0 }
+        let set = at + word(d, at + 10 + c.to_u64() * 2)
+        let n = word(d, set)
+        let k = first_row(n, g, { k => word(d, set + 2 + k * (size + 2)) })
+        if k >= n || word(d, set + 2 + k * (size + 2)) != g { return 0 }
+        value = set + 4 + k * (size + 2)
+    } else {
+        let x = class(d, at + word(d, at + 8), r.items[i].g)
+        let y = class(d, at + word(d, at + 10), g)
+        if x >= word(d, at + 12) || y >= word(d, at + 14) { return 0 }
+        value = at + 16 + (x * word(d, at + 14) + y) * size
+    }
+    r.shift(d, value, a, i)
+    r.shift(d, value + record(a), b, j)
+    if b != 0 { j + 1 } else { j }
+}
+
+/// The rules a table turns on for a script, in the order they run. Also says whether one of them is for kerning.
+fn rules(d: [u8], table: u64, script: u64, wanted: [u64]) -> (Vec<u64>, bool) {
+    let out: Vec<u64> = []
+    let kerns = false
+    let scripts = table + word(d, table + 4)
+    let features = table + word(d, table + 6)
+    let found: u64 = 0
+    for want in [script, 0x4446_4c54u64, 0x6466_6c74u64, 0x6c61_746eu64] {
+        for i in 0..word(d, scripts) { if found == 0 && want != 0 && long(d, scripts + 2 + i * 6) == want { found = scripts + word(d, scripts + 6 + i * 6) } }
+    }
+    if found == 0 || word(d, found) == 0 { return (move out, false) }
+    let lang = found + word(d, found)
+    let must = word(d, lang + 2)
+    for i in 0..word(d, lang + 4) + 1 {
+        let n = if i == 0 { must } else { word(d, lang + 4 + i * 2) }
+        if n >= word(d, features) { continue }
+        let tag = long(d, features + 2 + n * 6)
+        let on = i == 0
+        for w in wanted { if w == tag { on = true } }
+        if !on { continue }
+        if tag == KERN { kerns = true }
+        let at = features + word(d, features + 6 + n * 6)
+        for k in 0..word(d, at + 2) {
+            let l = word(d, at + 4 + k * 2)
+            if !out.contains(l) { out.push(l) }
+        }
+    }
+    out.sort()
+    (move out, kerns)
+}
+
+const MOST: u64 = 65_536
+const KERN: u64 = 0x6b65_726e
+/// ccmp locl rlig rclt calt clig liga
+const JOINS: [u64; 7] = [0x6363_6d70, 0x6c6f_636c, 0x726c_6967, 0x7263_6c74, 0x6361_6c74, 0x636c_6967, 0x6c69_6761]
+/// kern dist
+const MOVES: [u64; 2] = [KERN, 0x6469_7374]
+
+fn Rules.run(mut r: Rules, d: [u8], list: [u64]) {
+    for l in list {
+        let i: u64 = 0
+        while i < r.items.len() && r.left > 0 {
+            let next = r.apply(d, l, i, 0)
+            i = std.num.max(next, i + 1)
+        }
+    }
+}
+
+/// Kerning from the older table, for fonts without newer rules.
+fn kern(d: [u8], at: u64, a: u64, b: u64) -> i32 {
+    if word(d, at) != 0 { return 0 }
+    let sum: i32 = 0
+    let p = at + 4
+    for i in 0..word(d, at + 2) {
+        let cover = word(d, p + 4)
+        if cover & 0xff07 == 1 {
+            let n = word(d, p + 6)
+            let want = (a << 16) | b
+            let k = first_row(n, want, { k => long(d, p + 14 + k * 6) })
+            if k < n && long(d, p + 14 + k * 6) == want { sum += signed(d, p + 18 + k * 6) }
+        }
+        p += word(d, p + 2)
+    }
+    sum
+}
+
+/// Places a line of text. `.None` when it has characters we don't handle.
+fn Font.line(f: Font, d: [u8], text: [u8]) -> Option<Vec<Item>> {
+    let items: Vec<Item> = []
+    let kind: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = char_at(text, at)
+        if !ours(c.0) { return .None }
+        if kind == 0 { kind = script(c.0) }
+        items.push(Item { g: f.glyph(d, c.0.to_u64()), from: at.to_u32() })
+        at += c.1
+    }
+    if f.gsub != 0 {
+        let (list, _) = rules(d, f.gsub, kind, JOINS)
+        if !list.is_empty() {
+            let r = Rules { f, table: f.gsub, moves: false, left: 4096 + items.len() * 256, items: move items }
+            r.run(d, list)
+            let Rules { items: made, .. } = move r
+            items = move made
+            // Marks have rules of their own.
+            for i in items { if f.kind(d, i.g) == 3 { return .None } }
+        }
+    }
+    for i in mut items { i.step = f.step(d, i.g) }
+    let kerned = false
+    if f.gpos != 0 {
+        let (list, has) = rules(d, f.gpos, kind, MOVES)
+        kerned = has
+        if !list.is_empty() {
+            let r = Rules { f, table: f.gpos, moves: true, left: 4096 + items.len() * 256, items: move items }
+            r.run(d, list)
+            let Rules { items: made, .. } = move r
+            items = move made
+        }
+    }
+    if !kerned && f.kern != 0 && items.len() > 1 {
+        for i in 0..items.len() - 1 { items[i].step += kern(d, f.kern, items[i].g, items[i + 1].g) }
+    }
+    .Some(items)
+}
+
+/// A character and its length in bytes. Bytes that aren't text come back as 0xfffd.
+fn char_at(s: [u8], at: u64) -> (u32, u64) {
+    let a = byte(s, at)
+    if a < 0x80 { return (a.to_u32(), 1) }
+    let n: u64 = if a >= 0xf0 && a < 0xf5 { 4 } else if a >= 0xe0 && a < 0xf0 { 3 } else if a >= 0xc2 && a < 0xe0 { 2 } else { 0 }
+    if n == 0 { return (0xfffd, 1) }
+    let c = a & (0x7f >> n)
+    for i in 1..n {
+        let b = byte(s, at + i)
+        if b & 0xc0 != 0x80 { return (0xfffd, 1) }
+        c = (c << 6) | (b & 0x3f)
+    }
+    (c.to_u32(), n)
+}

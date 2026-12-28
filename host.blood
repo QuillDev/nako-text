@@ -1,0 +1,35 @@
+/// What a host's text code calls. Fonts are lent for each call and nothing is kept, so any thread can call.
+namespace nako.text
+
+/// A placed glyph in pixels. `from` is the first byte of the text it came from.
+@repr(C) @derive(Copy)
+struct Placed { glyph: u32, from: u32, step: f32, x: f32, y: f32 }
+
+/// Places a line at `px` pixels per em. Returns how many glyphs, or -1 when the text or font needs other code.
+@export("nako_text_place")
+pub fn place(font: [u8], index: u32, text: [u8], px: f32, mut out: [Placed]) -> i32 {
+    let .Some(f) = Font.open(font, index.to_u64()) else { return -1 }
+    let .Some(items) = f.line(font, text) else { return -1 }
+    let k = px / f.units.to_f32()
+    let n = std.num.min(items.len(), out.len())
+    for i in 0..n {
+        let t = items[i]
+        out[i] = Placed { glyph: t.g.to_u32(), from: t.from, step: t.step.to_f32() * k, x: t.x.to_f32() * k, y: t.y.to_f32() * k }
+    }
+    n.to_i32()
+}
+
+/// Draws a glyph into `out`, a byte per pixel. `box` gets its left, top, width and height, with y down from the baseline.
+/// Returns -1 when the font needs other code.
+@export("nako_text_draw")
+pub fn draw(font: [u8], index: u32, glyph: u32, px: f32, shift: f32, mut out: [u8], mut box: [i32]) -> i32 {
+    let .Some(f) = Font.open(font, index.to_u64()) else { return -1 }
+    let .Some(p) = f.draw(font, glyph.to_u64(), px, shift, 256) else { return -1 }
+    if box.len() < 4 || out.len() < p.cover.len() { return -1 }
+    box[0] = p.left
+    box[1] = p.top
+    box[2] = p.w.to_i32()
+    box[3] = p.h.to_i32()
+    for i in 0..p.cover.len() { out[i] = p.cover[i] }
+    0
+}
