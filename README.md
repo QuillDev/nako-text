@@ -6,7 +6,7 @@ It handles Latin, Greek, Cyrillic, Chinese, Japanese and Korean, from TrueType a
 
 ## Use
 
-Requires Blood 0.0.24. Add this to `deps` in `package.blood`, then run `blood pkg lock`:
+Requires Blood 0.0.27. Add this to `deps` in `package.blood`, then run `blood pkg lock`:
 
 ```blood
 Dep { name: "nako.text", source: .Git { url: "https://github.com/QuillDev/nako-text.git", tag: "v0.1.0" }, allow_ffi: true, allow_callbacks: ["nako_text_draw", "nako_text_place"] }
